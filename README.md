@@ -1,3 +1,29 @@
+> [!NOTE]
+> This repository is `gro-a-tog/zlinter` on `github.com`: upstream
+> [KurtWagner/zlinter](https://github.com/KurtWagner/zlinter) with the fixes it
+> needs to build on a Zig master newer than the one upstream last caught up
+> with. Branch `master` is upstream's `master` with those fixes committed on
+> top. Branch `upstream` marks the upstream commit that `master` last merged.
+>
+> Last made to work with Zig `0.18.0-dev.1272+2ff397f75`. `zig build test`
+> passes on that build.
+>
+> To merge a newer upstream:
+>
+> ```shell
+> git remote add github https://github.com/KurtWagner/zlinter.git # once
+> git fetch github
+> git merge github/master
+> zig build test
+> git push origin master github/master:refs/heads/upstream
+> ```
+>
+> Where upstream has fixed the same thing itself, keep upstream's version.
+> When `zig build test` fails after the merge, the installed std is the source
+> of truth: find the commit that changed the API in Zig's history
+> (`codeberg.org/ziglang/zig`), use what replaced it, and update the Zig build
+> named above.
+
 <div align=center>
 
 <img width="128" height="128" src="icon_512.png" alt="Zlinter icon">
