@@ -135,7 +135,7 @@ pub fn build(b: *std.Build) !void {
     // zig build lint -
     const lint_cmd = b.step("lint", "Lint source code.");
     lint_cmd.dependOn(step: {
-        var builder = zlinter.builder(b, .{ .target = target });
+        var builder = zlinter.builder(b, .{ .target = target, .dependency = b.dependency("zlinter", .{}) });
         const no_dogs_custom_rule = b.dependency("no_dogs_custom_rule", .{});
         inline for (@typeInfo(zlinter.BuiltinLintRule).@"enum".field_values) |field_value|
             builder.addRule(.{ .builtin = @fromBackingInt(@intCast(field_value)) }, .{});

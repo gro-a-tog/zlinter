@@ -12,7 +12,7 @@ configs: std.ArrayList(LintConfig),
 arenas: std.ArrayList(std.heap.ArenaAllocator),
 
 /// Index of dir absolute path to resolved config id (if any)
-config_by_dir_abs_path: std.StringHashMapUnmanaged(?LintConfigId),
+config_by_dir_abs_path: std.hash_map.String(?LintConfigId),
 rules: []const LintRule,
 
 const vtable: zlinter.session.LintConfigStore.VTable = .{

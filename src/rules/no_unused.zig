@@ -43,7 +43,7 @@ fn run(
     const token_tags = tree.tokens.items(.tag);
 
     var container_references = ReferenceIndex{};
-    var unused_problem_by_decl: std.AutoHashMapUnmanaged(
+    var unused_problem_by_decl: std.hash_map.Auto(
         Ast.Node.Index,
         ?DeclarationProblem,
     ) = .empty;
@@ -140,7 +140,7 @@ const DeclReference = struct {
 };
 
 const ReferenceIndex = struct {
-    by_name: std.StringHashMapUnmanaged(std.ArrayList(DeclReference)) = .empty,
+    by_name: std.hash_map.String(std.ArrayList(DeclReference)) = .empty,
 
     fn append(
         self: *ReferenceIndex,
@@ -258,7 +258,7 @@ fn containerDeclarationCandidates(
     tree: Ast,
     token_tags: []const std.zig.Token.Tag,
     references: *const ReferenceIndex,
-    unused_problem_by_decl: *std.AutoHashMapUnmanaged(
+    unused_problem_by_decl: *std.hash_map.Auto(
         Ast.Node.Index,
         ?DeclarationProblem,
     ),
@@ -281,7 +281,7 @@ fn appendContainerDeclarationCandidates(
     tree: Ast,
     token_tags: []const std.zig.Token.Tag,
     references: *const ReferenceIndex,
-    unused_problem_by_decl: *std.AutoHashMapUnmanaged(
+    unused_problem_by_decl: *std.hash_map.Auto(
         Ast.Node.Index,
         ?DeclarationProblem,
     ),
@@ -332,7 +332,7 @@ fn cachedUnusedDeclarationProblem(
     token_tags: []const std.zig.Token.Tag,
     references: *const ReferenceIndex,
     decl: Ast.Node.Index,
-    unused_problem_by_decl: *std.AutoHashMapUnmanaged(
+    unused_problem_by_decl: *std.hash_map.Auto(
         Ast.Node.Index,
         ?DeclarationProblem,
     ),

@@ -1,4 +1,3 @@
-const Self = @This();
 
 pub const BuiltinLintRule = enum {
     field_naming,
@@ -60,6 +59,12 @@ const BuildOptions = struct {
 };
 
 pub const BuilderOptions = struct {
+    /// The zlinter package that lints, as `b.dependency("zlinter", .{})`
+    /// gives it to the package that depends on zlinter. Give it the tracy
+    /// options below as its arguments too, `.tracy` and `.@"tracy-callstack"`
+    /// and so on, so that the library and the linter agree.
+    dependency: *std.Build.Dependency,
+
     /// You should never need to set this. Defaults to native host.
     target: ?std.Build.ResolvedTarget = null,
 
@@ -109,6 +114,7 @@ pub fn builder(b: *std.Build, options: BuilderOptions) StepBuilder {
             .tracy_allocation = options.tracy_allocation,
             .tracy_callstack_depth = options.tracy_callstack_depth,
         },
+        .dependency = options.dependency,
         .b = b,
     };
 }
@@ -131,6 +137,7 @@ const StepBuilder = struct {
     exclude: std.ArrayList(LintExcludeSource),
     compile_units: std.ArrayList(CompileUnitSelector),
     options: BuildOptions,
+    dependency: *std.Build.Dependency,
     b: *std.Build,
 
     pub fn addRule(
@@ -148,10 +155,7 @@ const StepBuilder = struct {
                 .{
                     .optimize = self.options.optimize,
                     .target = self.options.target,
-                    .tracy = self.options.tracy,
-                    .tracy_callstack = self.options.tracy_callstack,
-                    .tracy_allocation = self.options.tracy_allocation,
-                    .tracy_callstack_depth = self.options.tracy_callstack_depth,
+                    .dependency = self.dependency,
                 },
                 config,
             ),
@@ -178,12 +182,7 @@ const StepBuilder = struct {
                     .target = self.options.target,
                     .zlinter_import = .{
                         .name = "zlinter",
-                        .module = self.b.dependencyFromBuildZig(Self, .{
-                            .tracy = self.options.tracy,
-                            .@"tracy-callstack" = self.options.tracy_callstack,
-                            .@"tracy-allocation" = self.options.tracy_allocation,
-                            .@"tracy-callstack-depth" = self.options.tracy_callstack_depth,
-                        }).module("zlinter"),
+                        .module = self.dependency.module("zlinter"),
                     },
                 },
                 config,
@@ -284,17 +283,7 @@ const StepBuilder = struct {
         return buildStep(
             b,
             self.rules.items,
-            .{
-                .dependency = b.dependencyFromBuildZig(
-                    Self,
-                    .{
-                        .tracy = self.options.tracy,
-                        .@"tracy-callstack" = self.options.tracy_callstack,
-                        .@"tracy-allocation" = self.options.tracy_allocation,
-                        .@"tracy-callstack-depth" = self.options.tracy_callstack_depth,
-                    },
-                ),
-            },
+            .{ .dependency = self.dependency },
             self.include.items,
             self.exclude.items,
             if (self.compile_units.items.len > 0) self.compile_units.items else null,
@@ -799,19 +788,11 @@ fn buildRule(
     options: struct {
         target: std.Build.ResolvedTarget,
         optimize: std.lang.OptimizeMode,
-        tracy: bool,
-        tracy_callstack: bool,
-        tracy_allocation: bool,
-        tracy_callstack_depth: u32,
+        dependency: *std.Build.Dependency,
     },
     config: anytype,
 ) BuiltRule {
-    const zlinter_dependency = b.dependencyFromBuildZig(@This(), .{
-        .tracy = options.tracy,
-        .@"tracy-callstack" = options.tracy_callstack,
-        .@"tracy-allocation" = options.tracy_allocation,
-        .@"tracy-callstack-depth" = options.tracy_callstack_depth,
-    });
+    const zlinter_dependency = options.dependency;
     const zlinter_import = std.Build.Module.Import{
         .name = "zlinter",
         .module = zlinter_dependency.module("zlinter"),
@@ -959,7 +940,7 @@ fn createLintBuiltinModule(
 }
 
 fn readHtmlTemplate(b: *std.Build, path: []const u8) ![]const u8 {
-    const rules_path = try b.root.join(b.allocator, path);
+    const rules_path = try b.package.root.join(b.allocator, path);
 
     const io = b.graph.io;
     var file = try rules_path.root_dir.handle.openFile(io, rules_path.subPathOrDot(), .{});
