@@ -1,29 +1,3 @@
-> [!NOTE]
-> This repository is `gro-a-tog/zlinter` on `github.com`: upstream
-> [KurtWagner/zlinter](https://github.com/KurtWagner/zlinter) with the fixes it
-> needs to build on a Zig master newer than the one upstream last caught up
-> with. Branch `master` is upstream's `master` with those fixes committed on
-> top. Branch `upstream` marks the upstream commit that `master` last merged.
->
-> Last made to work with Zig `0.18.0-dev.1272+2ff397f75`. `zig build test`
-> passes on that build.
->
-> To merge a newer upstream:
->
-> ```shell
-> git remote add github https://github.com/KurtWagner/zlinter.git # once
-> git fetch github
-> git merge github/master
-> zig build test
-> git push origin master github/master:refs/heads/upstream
-> ```
->
-> Where upstream has fixed the same thing itself, keep upstream's version.
-> When `zig build test` fails after the merge, the installed std is the source
-> of truth: find the commit that changed the API in Zig's history
-> (`codeberg.org/ziglang/zig`), use what replaced it, and update the Zig build
-> named above.
-
 <div align=center>
 
 <img width="128" height="128" src="icon_512.png" alt="Zlinter icon">
@@ -44,6 +18,24 @@ A **linter** is a tool that automatically checks source code for style issues, b
 
 ![Screenshot](./screenshot.png)
 </div>
+
+This is a fork of [zlinter](https://github.com/KurtWagner/zlinter) with the
+fixes it needs to build on a newer Zig master than upstream's `master` branch
+supports. It is upstream commit 79e6f2c with those fixes. It is tested with
+Zig 0.18.0-dev.1727+dc7c69682, the minimum version in `build.zig.zon`. Fetch
+the `master` branch: `zig fetch --save git+https://github.com/gro-a-tog/zlinter#master`.
+
+One fix changes how you call zlinter. Zig master removed
+`std.Build.dependencyFromBuildZig`, which `zlinter.builder` used to find its
+own package, so you pass the package in. Every call to `zlinter.builder` in
+the instructions below also needs a `.dependency` field:
+
+```zig
+var builder = zlinter.builder(b, .{ .dependency = b.dependency("zlinter", .{}) });
+```
+
+If you set zlinter's tracy options, pass them to `b.dependency` too, so that
+the library and the linter agree.
 
 ## Table of contents
 
