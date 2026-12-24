@@ -15,6 +15,9 @@ root_build_config_id: ?BuildConfigStore.ConfigId = null,
 compile_contexts: std.MultiArrayList(CompileContext) = .empty,
 module_ids_by_file: std.hash_map.Auto(FileStore.FileId, std.ArrayList(ModuleStore.ModuleId)) = .empty,
 module_file_index_built: bool = false,
+/// Each file under each module of the build that holds it, in each view that
+/// an indexed compile unit has of the module.
+indexed_module_files: std.hash_map.Auto(ModuleFileView, void) = .empty,
 resolved_decl_types_by_module: std.hash_map.Auto(ResolvedDeclTypeKey, ResolvedDeclType) = .empty,
 resolved_decl_by_module_file_node: std.hash_map.Auto(ResolvedNodeDeclKey, ?DeclStore.DeclId) = .empty,
 decl_cands_by_node: std.hash_map.Auto(FileNodeKey, []const DeclCandidate) = .empty,
@@ -752,6 +755,22 @@ const ReachKey = enum(u64) {
         return @fromBackingInt(@intCast((@as(u64, @backingInt(file_id)) << 32) |
             @as(u64, @backingInt(module_id))));
     }
+
+    fn fileId(self: ReachKey) FileStore.FileId {
+        return @fromBackingInt(@intCast(@backingInt(self) >> 32));
+    }
+
+    fn moduleId(self: ReachKey) ModuleStore.ModuleId {
+        return @fromBackingInt(@intCast(@as(u32, @truncate(@backingInt(self)))));
+    }
+};
+
+/// A file of a module as a compile unit sees it. `imports` tells apart the
+/// compile units in which a name that the module's files import means another
+/// module.
+const ModuleFileView = struct {
+    reach: ReachKey,
+    imports: u64,
 };
 
 const ReachQueueItem = struct {
@@ -770,8 +789,15 @@ fn indexModuleFiles(
 
     const compile_root_file_id = self.module_store.rootFileId(root_module_id);
 
-    var visited = std.hash_map.Auto(ReachKey, void).empty;
+    // Whether each file visited under a module imports the compile unit's root.
+    var visited = std.array_hash_map.Auto(ReachKey, bool).empty;
     defer visited.deinit(gpa);
+
+    var named_imports = std.hash_map.Auto(u64, void).empty;
+    defer named_imports.deinit(gpa);
+
+    var imports_by_module = std.hash_map.Auto(ModuleStore.ModuleId, u64).empty;
+    defer imports_by_module.deinit(gpa);
 
     var queue = std.ArrayList(ReachQueueItem).empty;
     defer queue.deinit(gpa);
@@ -786,9 +812,8 @@ fn indexModuleFiles(
         const visited_entry = oom(visited.getOrPut(gpa, key));
         if (visited_entry.found_existing) continue;
 
-        self.appendModuleForFile(item.file_id, root_module_id);
-
         const tree = self.file_store.fileTree(item.file_id);
+        var names_root = false;
         var node_index: u32 = @backingInt(Ast.Node.Index.root);
         nodes: while (node_index < tree.nodes.len) : (node_index += 1) {
             const node: Ast.Node.Index = @fromBackingInt(@intCast(node_index));
@@ -821,11 +846,24 @@ fn indexModuleFiles(
                     else
                         null;
                 },
-                .root => .{
-                    .file_id = compile_root_file_id,
-                    .module_id = root_module_id,
+                .root => root: {
+                    names_root = true;
+                    break :root .{
+                        .file_id = compile_root_file_id,
+                        .module_id = root_module_id,
+                    };
                 },
                 .module => module: {
+                    var hasher = std.hash.Wyhash.init(@backingInt(item.module_id));
+                    hasher.update(import_path);
+                    if (!oom(named_imports.getOrPut(gpa, hasher.final())).found_existing) {
+                        const seen_as = self.module_store.moduleIdByImportName(root_module_id, import_path);
+                        std.hash.autoHash(&hasher, seen_as);
+                        const imports = oom(imports_by_module.getOrPutValue(gpa, item.module_id, 0));
+                        // A sum, since the files of a module come in any order.
+                        imports.value_ptr.* +%= hasher.final();
+                    }
+
                     const imported_module_id = self.module_store.moduleIdByImportName(
                         item.module_id,
                         import_path,
@@ -844,6 +882,20 @@ fn indexModuleFiles(
             const next = resolved orelse continue :nodes;
             oom(queue.append(gpa, next));
         }
+
+        visited_entry.value_ptr.* = names_root;
+    }
+
+    // Compile units that see a module alike lint its files once between them,
+    // so that a library is not linted for each program that uses it. A file
+    // that imports their root is another file in each.
+    for (visited.keys(), visited.values()) |key, names_root| {
+        const indexed = oom(self.indexed_module_files.getOrPut(self.runtime.sessionArena(), .{
+            .reach = key,
+            .imports = imports_by_module.get(key.moduleId()) orelse 0,
+        }));
+        if (!indexed.found_existing or names_root)
+            self.appendModuleForFile(key.fileId(), root_module_id);
     }
 }
 
@@ -3155,6 +3207,226 @@ test "moduleIdsForFile includes shared dependency children" {
     }
     try std.testing.expect(found_root1);
     try std.testing.expect(found_root2);
+}
+
+test "moduleIdsForFile takes a shared file that names no root once" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try testing.writeFile(tmp.dir, "root1.zig", "const dep = @import(\"dep\");");
+    try testing.writeFile(tmp.dir, "root2.zig", "const dep = @import(\"dep\");");
+    try tmp.dir.createDirPath(std.testing.io, "dep");
+    try testing.writeFile(tmp.dir, "dep/root.zig", "pub const child = @import(\"child.zig\");");
+    try testing.writeFile(tmp.dir, "dep/child.zig", "const std = @import(\"std\");");
+
+    var session = testing.initFakeContext(
+        arena.allocator(),
+        std.testing.io,
+    );
+
+    var root1_path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root1_path = root1_path_buffer[0..try tmp.dir.realPathFile(
+        std.testing.io,
+        "root1.zig",
+        &root1_path_buffer,
+    )];
+    var root2_path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root2_path = root2_path_buffer[0..try tmp.dir.realPathFile(
+        std.testing.io,
+        "root2.zig",
+        &root2_path_buffer,
+    )];
+    var dep_root_path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dep_root_path = dep_root_path_buffer[0..try tmp.dir.realPathFile(
+        std.testing.io,
+        "dep/root.zig",
+        &dep_root_path_buffer,
+    )];
+    var dep_child_path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dep_child_path = dep_child_path_buffer[0..try tmp.dir.realPathFile(
+        std.testing.io,
+        "dep/child.zig",
+        &dep_child_path_buffer,
+    )];
+
+    const root1_file_id = try session.file_store.resolve(root1_path);
+    const root2_file_id = try session.file_store.resolve(root2_path);
+    const dep_root_file_id = try session.file_store.resolve(dep_root_path);
+    const dep_child_file_id = try session.file_store.resolve(dep_child_path);
+
+    const build_config_id: BuildConfigStore.ConfigId = .fromIndex(0);
+    const root1_build_module: std.Build.Configuration.Module.Index = @fromBackingInt(@intCast(0));
+    const root2_build_module: std.Build.Configuration.Module.Index = @fromBackingInt(@intCast(1));
+    const dep_build_module: std.Build.Configuration.Module.Index = @fromBackingInt(@intCast(2));
+
+    const dep_module_id = session.module_store.resolve(.{
+        .root_file = dep_root_file_id,
+        .build_config = build_config_id,
+        .build_config_module = dep_build_module,
+        .module_id_by_import_name = .empty,
+    });
+
+    var root1_imports: std.hash_map.String(ModuleStore.ModuleId) = .empty;
+    try root1_imports.put(
+        arena.allocator(),
+        try arena.allocator().dupe(u8, "dep"),
+        dep_module_id,
+    );
+    const root1_module_id = session.module_store.resolve(.{
+        .root_file = root1_file_id,
+        .build_config = build_config_id,
+        .build_config_module = root1_build_module,
+        .module_id_by_import_name = root1_imports,
+    });
+
+    var root2_imports: std.hash_map.String(ModuleStore.ModuleId) = .empty;
+    try root2_imports.put(
+        arena.allocator(),
+        try arena.allocator().dupe(u8, "dep"),
+        dep_module_id,
+    );
+    const root2_module_id = session.module_store.resolve(.{
+        .root_file = root2_file_id,
+        .build_config = build_config_id,
+        .build_config_module = root2_build_module,
+        .module_id_by_import_name = root2_imports,
+    });
+
+    _ = session.appendCompileContext(.{
+        .step_index = @fromBackingInt(@intCast(0)),
+        .root_module = root1_module_id,
+    });
+    _ = session.appendCompileContext(.{
+        .step_index = @fromBackingInt(@intCast(1)),
+        .root_module = root2_module_id,
+    });
+
+    for ([_]FileStore.FileId{ dep_root_file_id, dep_child_file_id }) |file_id| {
+        const module_ids = session.moduleIdsForFile(file_id);
+        try std.testing.expectEqual(@as(usize, 1), module_ids.len);
+        try std.testing.expectEqual(root1_module_id, module_ids[0]);
+    }
+    for (
+        [_]FileStore.FileId{ root1_file_id, root2_file_id },
+        [_]ModuleStore.ModuleId{ root1_module_id, root2_module_id },
+    ) |file_id, module_id|
+        try std.testing.expectEqualSlices(
+            ModuleStore.ModuleId,
+            &.{module_id},
+            session.moduleIdsForFile(file_id),
+        );
+}
+
+test "moduleIdsForFile takes a shared file once for each meaning of its imports" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try testing.writeFile(tmp.dir, "root1.zig", "const dep = @import(\"dep\");");
+    try testing.writeFile(tmp.dir, "root2.zig", "const dep = @import(\"dep\");");
+    try tmp.dir.createDirPath(std.testing.io, "dep");
+    try testing.writeFile(tmp.dir, "dep/root.zig", "pub const child = @import(\"child.zig\");");
+    try testing.writeFile(tmp.dir, "dep/child.zig", "const other = @import(\"other\");");
+
+    var session = testing.initFakeContext(
+        arena.allocator(),
+        std.testing.io,
+    );
+
+    var root1_path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root1_path = root1_path_buffer[0..try tmp.dir.realPathFile(
+        std.testing.io,
+        "root1.zig",
+        &root1_path_buffer,
+    )];
+    var root2_path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root2_path = root2_path_buffer[0..try tmp.dir.realPathFile(
+        std.testing.io,
+        "root2.zig",
+        &root2_path_buffer,
+    )];
+    var dep_root_path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dep_root_path = dep_root_path_buffer[0..try tmp.dir.realPathFile(
+        std.testing.io,
+        "dep/root.zig",
+        &dep_root_path_buffer,
+    )];
+    var dep_child_path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dep_child_path = dep_child_path_buffer[0..try tmp.dir.realPathFile(
+        std.testing.io,
+        "dep/child.zig",
+        &dep_child_path_buffer,
+    )];
+
+    const root1_file_id = try session.file_store.resolve(root1_path);
+    const root2_file_id = try session.file_store.resolve(root2_path);
+    const dep_root_file_id = try session.file_store.resolve(dep_root_path);
+    const dep_child_file_id = try session.file_store.resolve(dep_child_path);
+
+    const build_config_id: BuildConfigStore.ConfigId = .fromIndex(0);
+    const root1_build_module: std.Build.Configuration.Module.Index = @fromBackingInt(@intCast(0));
+    const root2_build_module: std.Build.Configuration.Module.Index = @fromBackingInt(@intCast(1));
+    const dep_build_module: std.Build.Configuration.Module.Index = @fromBackingInt(@intCast(2));
+
+    const dep_module_id = session.module_store.resolve(.{
+        .root_file = dep_root_file_id,
+        .build_config = build_config_id,
+        .build_config_module = dep_build_module,
+        .module_id_by_import_name = .empty,
+    });
+
+    var root1_imports: std.hash_map.String(ModuleStore.ModuleId) = .empty;
+    try root1_imports.put(
+        arena.allocator(),
+        try arena.allocator().dupe(u8, "dep"),
+        dep_module_id,
+    );
+    const root1_module_id = session.module_store.resolve(.{
+        .root_file = root1_file_id,
+        .build_config = build_config_id,
+        .build_config_module = root1_build_module,
+        .module_id_by_import_name = root1_imports,
+    });
+
+    var root2_imports: std.hash_map.String(ModuleStore.ModuleId) = .empty;
+    try root2_imports.put(
+        arena.allocator(),
+        try arena.allocator().dupe(u8, "dep"),
+        dep_module_id,
+    );
+    // Only the second program calls a module by the name that the child imports.
+    try root2_imports.put(
+        arena.allocator(),
+        try arena.allocator().dupe(u8, "other"),
+        root1_module_id,
+    );
+    const root2_module_id = session.module_store.resolve(.{
+        .root_file = root2_file_id,
+        .build_config = build_config_id,
+        .build_config_module = root2_build_module,
+        .module_id_by_import_name = root2_imports,
+    });
+
+    _ = session.appendCompileContext(.{
+        .step_index = @fromBackingInt(@intCast(0)),
+        .root_module = root1_module_id,
+    });
+    _ = session.appendCompileContext(.{
+        .step_index = @fromBackingInt(@intCast(1)),
+        .root_module = root2_module_id,
+    });
+
+    for ([_]FileStore.FileId{ dep_root_file_id, dep_child_file_id }) |file_id|
+        try std.testing.expectEqualSlices(
+            ModuleStore.ModuleId,
+            &.{ root1_module_id, root2_module_id },
+            session.moduleIdsForFile(file_id),
+        );
 }
 
 const Args = @import("../Args.zig");
